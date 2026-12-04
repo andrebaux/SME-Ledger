@@ -67,6 +67,8 @@ const ACCENT_SWATCHES = [
 ];
 
 function round2(n) { return Math.round((Number(n) + Number.EPSILON) * 100) / 100; }
+// Unit costs (e.g. price per gram) can be fractions of a cent, so keep 6 decimals.
+function round6(n) { return Math.round((Number(n) + Number.EPSILON) * 1e6) / 1e6; }
 
 function shade(hex, percent) {
   const f = parseInt(hex.slice(1), 16), t = percent < 0 ? 0 : 255, p = Math.abs(percent);
@@ -175,7 +177,7 @@ export default function App() {
   function addTransaction(tx) { setTransactions((prev) => [{ ...tx, amount: round2(tx.amount), id: uid() }, ...prev]); }
   function deleteTransaction(id) { setTransactions((prev) => prev.filter((t) => t.id !== id)); }
   function addInventoryItem(item) {
-    setInventory((prev) => [{ ...item, costPrice: round2(item.costPrice), id: uid() }, ...prev]);
+    setInventory((prev) => [{ ...item, costPrice: round6(item.costPrice), id: uid() }, ...prev]);
   }
   function deleteInventoryItem(id) { setInventory((prev) => prev.filter((i) => i.id !== id)); }
   function adjustStock(id, delta) {
@@ -195,6 +197,8 @@ export default function App() {
   function deleteRecipe(id) { setRecipes((prev) => prev.filter((r) => r.id !== id)); }
 
   const fmt = (n) => `${currency}${Math.abs(n).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  // For per-unit ingredient costs: show up to 4 decimals when the value is under 1 (e.g. $0.0045/g).
+  const fmtUnit = (n) => `${currency}${Math.abs(n).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: Math.abs(n) < 1 ? 4 : 2 })}`;
 
   const theme = useMemo(() => {
     const base = THEMES.find((t) => t.id === themeId) || DEFAULT_THEME;
@@ -275,7 +279,7 @@ export default function App() {
           <ExpensesList transactions={transactions} fmt={fmt} onDelete={deleteTransaction} setView={setView} />
         )}
         {view === "inventory" && (
-          <InventoryList inventory={inventory} fmt={fmt} setView={setView} onAdjust={adjustStock} onDelete={deleteInventoryItem} />
+          <InventoryList inventory={inventory} fmtUnit={fmtUnit} setView={setView} onAdjust={adjustStock} onDelete={deleteInventoryItem} />
         )}
         {view === "events" && (
           <EventsList events={events} transactions={transactions} fmt={fmt} setView={setView}
@@ -311,7 +315,7 @@ export default function App() {
           <AddExpense onSave={(tx) => { addTransaction(tx); setView("expenses"); }} />
         )}
         {view === "addItem" && (
-          <AddInventoryItem onSave={(item) => { addInventoryItem(item); setView("inventory"); }} />
+          <AddInventoryItem fmtUnit={fmtUnit} onSave={(item) => { addInventoryItem(item); setView("inventory"); }} />
         )}
         {view === "addEvent" && (
           <AddEvent onSave={addEvent} />
@@ -476,7 +480,6 @@ function HomeGrid({ setView, lowStockCount, eventsCount, totals, fmt, email, onS
 
   return (
     <div>
-      {businessName.trim() && <div style={styles.businessNameHeading}>{businessName}</div>}
       <div style={styles.homeIntro}>
         <div style={styles.homeIntroLabel}>Net balance</div>
         <div style={{ ...styles.homeIntroAmount, color: totals.net >= 0 ? "#2F6B4F" : "#A13D2E" }}>
@@ -662,7 +665,7 @@ function AddRowButton({ label, tone, onClick, icon, full }) {
   );
 }
 
-function InventoryList({ inventory, fmt, setView, onAdjust, onDelete }) {
+function InventoryList({ inventory, fmtUnit, setView, onAdjust, onDelete }) {
   const [adjustState, setAdjustState] = useState(null);
   const [qtyInput, setQtyInput] = useState("");
   const [restockMode, setRestockMode] = useState("amount"); // amount | packs
@@ -695,10 +698,15 @@ function InventoryList({ inventory, fmt, setView, onAdjust, onDelete }) {
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={styles.txnDesc}>{item.name}</div>
                     <div style={styles.txnMeta}>
-                      {item.quantity} {item.unit} on hand · costs {fmt(item.costPrice)}/{item.unit}
-                      {item.packSize > 0 && ` · 1 pack = ${item.packSize}${item.unit}`}
-                      {low && <span style={{ color: "#A13D2E", fontWeight: 600 }}> · low stock</span>}
+                      {item.quantity}&nbsp;{item.unit} on hand · {fmtUnit(item.costPrice)}/{item.unit}
                     </div>
+                    {(item.packSize > 0 || low) && (
+                      <div style={styles.txnMeta}>
+                        {item.packSize > 0 && <>1 pack = {item.packSize}&nbsp;{item.unit}</>}
+                        {item.packSize > 0 && low && " · "}
+                        {low && <span style={{ color: "#A13D2E", fontWeight: 600 }}>low stock</span>}
+                      </div>
+                    )}
                   </div>
                   <button style={styles.stockBtn} onClick={() => openAdjust(item.id, "restock")} aria-label="Restock">
                     <Plus size={13} color="#2F6B4F" />
@@ -1096,22 +1104,28 @@ function AddExpense({ onSave, eventContext }) {
   );
 }
 
-function AddInventoryItem({ onSave }) {
+function AddInventoryItem({ onSave, fmtUnit }) {
   const [name, setName] = useState("");
   const [unit, setUnit] = useState("pcs");
   const [quantity, setQuantity] = useState("");
   const [costPrice, setCostPrice] = useState("");
+  const [costBasis, setCostBasis] = useState("pack"); // "pack" | "unit" (pack only applies once a pack size is entered)
   const [packSize, setPackSize] = useState("");
   const [lowStock, setLowStock] = useState("");
   const [error, setError] = useState("");
+
+  const pack = parseFloat(packSize) || 0;
+  const basis = pack > 0 ? costBasis : "unit";
+  const entered = parseFloat(costPrice) || 0;
+  const unitCost = basis === "pack" ? entered / pack : entered;
 
   function handleSave() {
     if (!name.trim()) { setError("Give the ingredient a name."); return; }
     const q = parseFloat(quantity) || 0;
     onSave({
       name: name.trim(), unit, quantity: q,
-      costPrice: round2(parseFloat(costPrice) || 0),
-      packSize: packSize ? parseFloat(packSize) : null,
+      costPrice: round6(unitCost),
+      packSize: pack > 0 ? pack : null,
       lowStock: lowStock ? parseFloat(lowStock) : null,
     });
   }
@@ -1131,12 +1145,22 @@ function AddInventoryItem({ onSave }) {
       <Field label={`Opening quantity (${unit})`}>
         <input type="number" inputMode="decimal" step="any" value={quantity} onChange={(e) => setQuantity(e.target.value)} placeholder="0" style={styles.input} />
       </Field>
-      <Field label={`Cost price per ${unit}`}>
-        <input type="number" inputMode="decimal" step="0.01" value={costPrice} onChange={(e) => setCostPrice(e.target.value)} placeholder="0.00" style={styles.input} />
-      </Field>
       <Field label={`Purchase pack size in ${unit} (optional)`}>
         <input type="number" inputMode="decimal" step="any" value={packSize} onChange={(e) => setPackSize(e.target.value)} placeholder={`e.g. 400 (if you buy 400${unit} packs)`} style={styles.input} />
         <div style={styles.catHint}>If you buy this in packs bigger than what a recipe needs — e.g. 400{unit} bags of flour used 100{unit} at a time — enter the pack size here. Restocking will then let you enter number of packs instead of doing the math yourself.</div>
+      </Field>
+      <Field label={basis === "pack" ? "Price you pay per pack" : `Cost price per ${unit}`}>
+        {pack > 0 && (
+          <div style={{ ...styles.chipRow, marginBottom: 8 }}>
+            {[["pack", `Per pack (${pack}${unit})`], ["unit", `Per ${unit}`]].map(([id, label]) => (
+              <button key={id} onClick={() => setCostBasis(id)} style={{ ...styles.chip, borderColor: basis === id ? "#B08D57" : "#D9DCC9", background: basis === id ? "#F3E9D8" : "#F7F8F1", color: basis === id ? "#7A5B29" : "#4B5A4E" }}>{label}</button>
+            ))}
+          </div>
+        )}
+        <input type="number" inputMode="decimal" step="any" value={costPrice} onChange={(e) => setCostPrice(e.target.value)} placeholder="0.00" style={styles.input} />
+        {unitCost > 0 && (
+          <div style={styles.catHint}>Recipes will cost this at {fmtUnit(unitCost)} per {unit}.</div>
+        )}
       </Field>
       <Field label={`Low stock warning below (optional)`}>
         <input type="number" inputMode="decimal" step="any" value={lowStock} onChange={(e) => setLowStock(e.target.value)} placeholder={`e.g. 2 ${unit}`} style={styles.input} />
